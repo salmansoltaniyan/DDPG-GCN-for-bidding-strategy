@@ -1,13 +1,59 @@
+# =============================================================================
+# Neural Network Models for DDPG / MADDPG Bidding Strategy
+# =============================================================================
+# This module defines all Actor and Critic network architectures used across
+# the DDPG and MADDPG bidding experiments, organised as follows:
+#
+#   Section 1 — Baseline MLP Networks
+#       ANet1 / CNet1   : 3-layer MLP actor / 4-layer MLP critic
+#       ANet2 / CNet2   : 1-hidden-layer MLP with weight init (64-dim)
+#       ANet25 / CNet25 : Wider 1-hidden-layer MLP (128-dim)
+#       ANet3 / CNet3   : 3-layer MLP actor / concatenated-input critic
+#       ANet4 / CNet4   : 2-stage MLP with wider critic (64→128 dims)
+#
+#   Section 2 — Graph Convolutional Network (GCN) Utilities
+#       nconv           : Single graph convolution kernel (AX product)
+#       multi_gcn       : Multi-order GCN layer (Wave-Net style)
+#       T_cheby_conv_ds : Chebyshev GCN with temporal convolution
+#       cheby_conv_ds   : Chebyshev GCN (spatial only, no temporal conv)
+#
+#   Section 3 — Adaptive Adjacency Matrix
+#       multi_head_A    : Multi-head learnable adjacency matrix
+#
+#   Section 4 — Temporal Encoders
+#       GRU             : GRU-based temporal feature extractor
+#       load_adj        : Utility to load a pre-computed adjacency matrix
+#
+#   Section 5 — GCN-Augmented Actor and Critic Networks
+#       ANet_GCN        : GCN-based Actor (graph topology-aware)
+#       CNet_GCN        : GCN-based Critic (graph topology-aware)
+# =============================================================================
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from algorithm.att import MHSA
 from torch.autograd import Variable
 
-# from scipy.stats import wasserstein_distance
 
+# =============================================================================
+# Section 1 — Baseline MLP Actor / Critic Networks
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Variant 1 — ANet1 / CNet1 : Deeper MLP (3/4 layers, no weight init)
+# -----------------------------------------------------------------------------
 
 class ANet1(nn.Module):
+    """Actor network: 3-layer MLP (s_dim → 128 → 64 → a_dim).
+
+    Output is squashed through tanh to bound actions to [-1, 1].
+
+    Args:
+        s_dim (int): State (observation) dimensionality.
+        a_dim (int): Action dimensionality.
+    """
+
     def __init__(self, s_dim, a_dim):
         super(ANet1, self).__init__()
         self.FC1 = nn.Linear(s_dim, 128)
@@ -17,311 +63,460 @@ class ANet1(nn.Module):
     def forward(self, obs):
         result = F.relu(self.FC1(obs))
         result = F.relu(self.FC2(result))
-        result = torch.tanh(self.FC3(result))
+        result = torch.tanh(self.FC3(result))  # Bound output to [-1, 1]
         return result
 
 
 class CNet1(nn.Module):
+    """Critic network: 4-layer MLP that fuses state and action representations.
+
+    The state is first projected through FC1, then concatenated with the action
+    before being passed through subsequent layers to produce a scalar Q-value.
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+    """
+
     def __init__(self, s_dim, a_dim):
         super(CNet1, self).__init__()
         self.FC1 = nn.Linear(s_dim, 128)
+        # After FC1 the state embedding (128) is concatenated with the actions (a_dim)
         self.FC2 = nn.Linear(128 + a_dim, 128)
         self.FC3 = nn.Linear(128, 64)
-        self.FC4 = nn.Linear(64, 1)
+        self.FC4 = nn.Linear(64, 1)  # Scalar Q-value output
 
     def forward(self, obs, acts):
-        result = F.relu(self.FC1(obs)) #为啥要先对obs用FC1变换一下，直接FC2不香吗
-        combined = torch.cat([result, acts], 1)
-        result = F.relu(self.FC2(combined))
+        # Project state separately to capture higher-level state features first
+        result   = F.relu(self.FC1(obs))
+        combined = torch.cat([result, acts], 1)  # Fuse state embedding + action
+        result   = F.relu(self.FC2(combined))
         return self.FC4(F.relu(self.FC3(result)))
 
 
+# -----------------------------------------------------------------------------
+# Variant 2 — ANet2 / CNet2 : Shallow MLP with weight initialisation (64-dim)
+# -----------------------------------------------------------------------------
+
 class ANet2(nn.Module):
-    def __init__(self, s_dim, a_dim, hidden_dim=64, cfg=None): #64
-        super(ANet2,self).__init__()
-        # if cfg is not None:
-        #     hidden_dim = cfg.
-        self.fc1 = nn.Linear(s_dim, hidden_dim)  #64
-        self.fc1.weight.data.normal_(0, 0.1)
+    """Actor network: 2-layer MLP (s_dim → hidden_dim → a_dim).
+
+    Weights are initialised from N(0, 0.1) for stable early training.
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+        hidden_dim (int): Hidden layer size (default 64).
+        cfg: Optional configuration object (currently unused).
+    """
+
+    def __init__(self, s_dim, a_dim, hidden_dim=64, cfg=None):
+        super(ANet2, self).__init__()
+        self.fc1 = nn.Linear(s_dim, hidden_dim)
+        self.fc1.weight.data.normal_(0, 0.1)   # Weight init
         self.out = nn.Linear(hidden_dim, a_dim)
         self.out.weight.data.normal_(0, 0.1)
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = F.relu(x)
-        x = self.out(x)
-        x = torch.tanh(x)
+        x = F.relu(self.fc1(x))
+        x = torch.tanh(self.out(x))  # Bound to [-1, 1]
         return x
 
 
 class CNet2(nn.Module):
-    def __init__(self, s_dim, a_dim, hidden_dim=64, cfg=None, device='cpu'): #64
-        super(CNet2,self).__init__()
-        self.fcs = nn.Linear(s_dim, hidden_dim) #64
+    """Critic network: parallel state/action streams merged via element-wise addition.
+
+    Both state and action are independently projected to hidden_dim, then summed
+    and passed through two more layers to produce a scalar Q-value.
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+        hidden_dim (int): Internal hidden size (default 64).
+        cfg: Optional configuration object (currently unused).
+        device (str): Torch device string.
+    """
+
+    def __init__(self, s_dim, a_dim, hidden_dim=64, cfg=None, device='cpu'):
+        super(CNet2, self).__init__()
+        # Independent projections for state and action
+        self.fcs  = nn.Linear(s_dim, hidden_dim)
         self.fcs.weight.data.normal_(0, 0.1)
-        self.fca = nn.Linear(a_dim, hidden_dim)
+        self.fca  = nn.Linear(a_dim, hidden_dim)
         self.fca.weight.data.normal_(0, 0.1)
+        # Merged processing
         self.fcsa = nn.Linear(hidden_dim, hidden_dim)
         self.fcsa.weight.data.normal_(0, 0.1)
-        self.out = nn.Linear(hidden_dim, 1)
+        self.out  = nn.Linear(hidden_dim, 1)
         self.out.weight.data.normal_(0, 0.1)
 
     def forward(self, s, a):
-        x = self.fcs(s)
-        y = self.fca(a)
-        xy = F.relu(x + y)
+        x  = self.fcs(s)
+        y  = self.fca(a)
+        xy = F.relu(x + y)          # Element-wise addition fuses state and action
         xy = F.relu(self.fcsa(xy))
-        actions_value = self.out(xy)
-        return actions_value
+        return self.out(xy)
 
+
+# -----------------------------------------------------------------------------
+# Variant 2.5 — ANet25 / CNet25 : Wider shallow MLP (128-dim)
+# -----------------------------------------------------------------------------
 
 class ANet25(nn.Module):
-    def __init__(self, s_dim, a_dim, hidden_dim=128): #128
-        super(ANet25,self).__init__()
-        self.fc1 = nn.Linear(s_dim, hidden_dim)  #64
+    """Actor network: 2-layer MLP with 128 hidden units.
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+        hidden_dim (int): Hidden layer size (default 128).
+    """
+
+    def __init__(self, s_dim, a_dim, hidden_dim=128):
+        super(ANet25, self).__init__()
+        self.fc1 = nn.Linear(s_dim, hidden_dim)
         self.fc1.weight.data.normal_(0, 0.1)
-        # self.fc2 = nn.Linear(hidden_dim, hidden_dim)  #64
-        # self.fc2.weight.data.normal_(0, 0.1)
         self.out = nn.Linear(hidden_dim, a_dim)
         self.out.weight.data.normal_(0, 0.1)
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = F.relu(x)
-        # x = F.relu(self.fc2(x))
-        x = self.out(x)
-        x = torch.tanh(x)
+        x = F.relu(self.fc1(x))
+        x = torch.tanh(self.out(x))
         return x
 
 
 class CNet25(nn.Module):
-    def __init__(self, s_dim, a_dim, hidden_dim=128): #128
-        super(CNet25,self).__init__()
-        self.fcs = nn.Linear(s_dim, hidden_dim) #64
+    """Critic network: parallel state/action streams, 128 hidden units.
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+        hidden_dim (int): Internal hidden size (default 128).
+    """
+
+    def __init__(self, s_dim, a_dim, hidden_dim=128):
+        super(CNet25, self).__init__()
+        self.fcs  = nn.Linear(s_dim, hidden_dim)
         self.fcs.weight.data.normal_(0, 0.1)
-        self.fca = nn.Linear(a_dim, hidden_dim)
+        self.fca  = nn.Linear(a_dim, hidden_dim)
         self.fca.weight.data.normal_(0, 0.1)
         self.fcsa = nn.Linear(hidden_dim, hidden_dim)
         self.fcsa.weight.data.normal_(0, 0.1)
-        self.out = nn.Linear(hidden_dim, 1)
+        self.out  = nn.Linear(hidden_dim, 1)
         self.out.weight.data.normal_(0, 0.1)
 
     def forward(self, s, a):
-        x = self.fcs(s)
-        y = self.fca(a)
-        xy = F.relu(x + y)
-        # xy = F.relu(self.fcsa(xy))
-        actions_value = self.out(xy)
-        return actions_value
+        x  = self.fcs(s)
+        y  = self.fca(a)
+        xy = F.relu(x + y)   # Element-wise fusion
+        return self.out(xy)
 
+
+# -----------------------------------------------------------------------------
+# Variant 3 — ANet3 / CNet3 : 3-layer MLP, concatenated state+action for Critic
+# -----------------------------------------------------------------------------
 
 class ANet3(nn.Module):
+    """Actor network: 3-layer MLP (o_dim → 64 → 64 → a_dim).
+
+    Note: fc2 is defined but skipped in forward (commented out) to act
+    as a 2-effective-layer network.
+
+    Args:
+        o_dim (int): Observation dimensionality.
+        a_dim (int): Action dimensionality.
+    """
+
     def __init__(self, o_dim, a_dim):
         super(ANet3, self).__init__()
-        self.fc1 = nn.Linear(o_dim, 64) #注意输入args.obs_shape[agent_id]
-        self.fc2 = nn.Linear(64, 64)
-        self.fc3 = nn.Linear(64, 64)
+        self.fc1        = nn.Linear(o_dim, 64)
+        self.fc2        = nn.Linear(64, 64)   # Defined but currently bypassed
+        self.fc3        = nn.Linear(64, 64)
         self.action_out = nn.Linear(64, a_dim)
-        # self.bn = nn.BatchNorm1d(o_dim)
 
     def forward(self, x):
-        # x = self.bn(x)
-        x = F.relu(self.fc1(x))
-        # x = F.relu(self.fc2(x))
-        x = F.relu(self.fc3(x))
+        x       = F.relu(self.fc1(x))
+        # fc2 skipped for ablation; fc3 used directly
+        x       = F.relu(self.fc3(x))
         actions = torch.tanh(self.action_out(x))
         return actions
 
 
 class CNet3(nn.Module):
+    """Critic network: concatenates state and action before FC layers.
+
+    Input = [s || a] → (o_dim + a_dim)
+
+    Args:
+        o_dim (int): Observation dimensionality (all agents' combined obs in MADDPG).
+        a_dim (int): Action dimensionality (all agents' combined actions in MADDPG).
+    """
+
     def __init__(self, o_dim, a_dim):
         super(CNet3, self).__init__()
-        self.fc1 = nn.Linear(o_dim+a_dim, 64) #注意输入 sum(args.obs_shape) + sum(args.action_shape)
-        self.fc2 = nn.Linear(64, 64)
-        self.fc3 = nn.Linear(64, 64)
+        self.fc1   = nn.Linear(o_dim + a_dim, 64)   # Concatenated input
+        self.fc2   = nn.Linear(64, 64)               # Defined but currently bypassed
+        self.fc3   = nn.Linear(64, 64)
         self.q_out = nn.Linear(64, 1)
-        # self.bn = nn.BatchNorm1d(o_dim+a_dim)
 
     def forward(self, s, a):
-        x = torch.cat([s, a], dim=1)
-        # x = self.bn(x)
-        x = F.relu(self.fc1(x))
-        # x = F.relu(self.fc2(x))
-        x = F.relu(self.fc3(x))
+        x       = torch.cat([s, a], dim=1)  # Concatenate state and action
+        x       = F.relu(self.fc1(x))
+        # fc2 skipped; fc3 used directly
+        x       = F.relu(self.fc3(x))
         q_value = self.q_out(x)
         return q_value
 
 
+# -----------------------------------------------------------------------------
+# Variant 4 — ANet4 / CNet4 : Expanding width MLP (64 → 128)
+# -----------------------------------------------------------------------------
+
 class ANet4(nn.Module):
+    """Actor network: 2-effective-layer MLP (s_dim → 64 → a_dim).
+
+    fc2 is defined but bypassed in forward (ablation placeholder).
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+    """
+
     def __init__(self, s_dim, a_dim):
-        super(ANet4,self).__init__()
+        super(ANet4, self).__init__()
         self.fc1 = nn.Linear(s_dim, 64)
         self.fc1.weight.data.normal_(0, 0.1)
-        self.fc2 = nn.Linear(64, 128)
+        self.fc2 = nn.Linear(64, 128)        # Defined but bypassed
         self.fc2.weight.data.normal_(0, 0.1)
-        self.out = nn.Linear(64, a_dim)
+        self.out = nn.Linear(64, a_dim)      # Note: takes fc1 output (64-dim)
         self.out.weight.data.normal_(0, 0.1)
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = F.relu(x)
-        # x = self.fc2(x)
-        # x = F.relu(x)
-        x = self.out(x)
-        x = torch.tanh(x)
+        x = F.relu(self.fc1(x))
+        # fc2 bypassed intentionally for current experiment config
+        x = torch.tanh(self.out(x))
         return x
 
 
 class CNet4(nn.Module):
+    """Critic network: parallel streams + expanding hidden layer (64 → 128).
+
+    Args:
+        s_dim (int): State dimensionality.
+        a_dim (int): Action dimensionality.
+    """
+
     def __init__(self, s_dim, a_dim):
-        super(CNet4,self).__init__()
-        self.fcs = nn.Linear(s_dim, 64)
+        super(CNet4, self).__init__()
+        self.fcs  = nn.Linear(s_dim, 64)
         self.fcs.weight.data.normal_(0, 0.1)
-        self.fca = nn.Linear(a_dim, 64)
+        self.fca  = nn.Linear(a_dim, 64)
         self.fca.weight.data.normal_(0, 0.1)
-        self.fcsa = nn.Linear(64, 128)
+        self.fcsa = nn.Linear(64, 128)       # Expanded capacity after fusion
         self.fcsa.weight.data.normal_(0, 0.1)
-        self.out = nn.Linear(128, 1)
+        self.out  = nn.Linear(128, 1)
         self.out.weight.data.normal_(0, 0.1)
 
     def forward(self, s, a):
-        x = self.fcs(s)
-        y = self.fca(a)
-        xy = F.relu(x + y)
-        xy = F.relu(self.fcsa(xy))
-        actions_value = self.out(xy)
-        return actions_value
+        x  = self.fcs(s)
+        y  = self.fca(a)
+        xy = F.relu(x + y)          # Element-wise fusion
+        xy = F.relu(self.fcsa(xy))  # Expand to 128-dim representation
+        return self.out(xy)
 
+
+# =============================================================================
+# Section 2 — Graph Convolutional Network (GCN) Utility Layers
+# =============================================================================
 
 class nconv(nn.Module):
+    """Single graph convolution: computes the product A · X.
+
+    Supports both static and dynamic (batch-wise) adjacency matrices.
+
+    Args:
+        dynamic_GCN (bool): If True, the adjacency matrix A varies per sample
+                            in the batch (shape: B × N × N). If False, a shared
+                            A is used for all samples (shape: N × N).
+    """
+
     def __init__(self, dynamic_GCN=False):
-        super(nconv,self).__init__()
+        super(nconv, self).__init__()
         self.dynamic_GCN = dynamic_GCN
 
-    def forward(self,x, A):
-        # 输入16 32 792 12        1 30 32    30 30   1 30 32
-        # A=A.transpose(-1,-2) #转置一下A矩阵(792 792)，好像没什么意义吧？？答：有！！！正常公式是AXW，但从下面矩阵乘法的顺序以及X的维度排序可看出，作者变成了X^T A W,但这样肯定不对的所以要变为X^T A^T W，才与原本公式前两个的整体呈一个转置关系。
-        # x = torch.einsum('ncvl,vw->ncwl',(x,A))
+    def forward(self, x, A):
+        """Compute A · X via Einstein summation.
+
+        Args:
+            x (Tensor): Node feature tensor.
+            A (Tensor): Adjacency matrix (static or dynamic).
+
+        Returns:
+            Tensor: Graph-convolved feature tensor.
+        """
         if self.dynamic_GCN:
-            # x = torch.einsum('bnm,bmc->bnc',(A,x)) #矩阵乘法AX
-            x = torch.einsum('bnm,bmct->bnct',(A,x)) #矩阵乘法AX
+            # Batch-wise adjacency: A shape (B, N, N), x shape (B, N, C, T)
+            x = torch.einsum('bnm,bmct->bnct', (A, x))
         else:
-            # x = torch.einsum('nm,bmc->bnc', (A, x))  # 矩阵乘法AX
-            x = torch.einsum('nm,bmct->bnct', (A, x))  # 矩阵乘法AX
+            # Shared adjacency: A shape (N, N), x shape (B, N, C, T)
+            x = torch.einsum('nm,bmct->bnct', (A, x))
         return x.contiguous()
 
 
 class multi_gcn(nn.Module):
-    def __init__(self,c_in,c_out,support_len=2,order=1, dynamic_GCN=False):
-        super(multi_gcn,self).__init__()
+    """Multi-order GCN layer (WaveNet-style graph convolution).
+
+    Computes higher-order graph convolutions by repeatedly multiplying
+    the adjacency matrix with node features, then aggregates via a
+    linear projection (all orders share the same weight matrix W).
+
+    Args:
+        c_in (int): Input feature dimension per node.
+        c_out (int): Output feature dimension per node.
+        support_len (int): Number of adjacency matrices in the support set.
+        order (int): Maximum polynomial order for diffusion convolutions.
+        dynamic_GCN (bool): Use batch-wise (dynamic) adjacency matrices.
+    """
+
+    def __init__(self, c_in, c_out, support_len=2, order=1, dynamic_GCN=False):
+        super(multi_gcn, self).__init__()
         self.nconv = nconv(dynamic_GCN)
-        c_in = (order*support_len+1)*c_in
-        # c_in = c_in
-        self.mlp = nn.Linear(c_in,c_out)
-        # self.mlp = nn.Conv2d(c_in, c_out, kernel_size=(1, 1), stride=(1, 1), bias=False) #4维时间扩充
-        # self.dropout = dropout
+        # Total input channels after concatenation of all orders + identity
+        c_in = (order * support_len + 1) * c_in
+        self.mlp   = nn.Linear(c_in, c_out)   # Shared weight W for all diffusion steps
         self.order = order
 
-    def forward(self,x,support): #这个x和support哪里输入来的？？？？？
-        #答：在model.py中395行：x = self.gconv[i](x, new_supports)，相当于x = multi_gcn(x, new_supports),这里的x, new_supports就传给了multi_gcn的forward输入的参数
-        out = [x] #x:16,32,792,12
-        for a in support:  #这一段相当于实现GCN中AXW中的AX，但是这个AX用的是gwnet里的“AX”
-            x1 = self.nconv(x,a)
+    def forward(self, x, support):
+        """Forward pass: multi-order graph diffusion + linear projection.
+
+        Args:
+            x (Tensor): Node features (B, N, C, T).
+            support (list[Tensor]): List of adjacency matrices.
+
+        Returns:
+            Tensor: Updated node features (B, N, c_out, T).
+        """
+        out = [x]  # Start with the identity (0-th order: X itself)
+
+        for a in support:
+            # First-order diffusion: A · X
+            x1 = self.nconv(x, a)
             out.append(x1)
-            for k in range(2, self.order + 1): #order:2,这里循环了一次
-                x2 = self.nconv(x1,a)
+            # Higher-order diffusion: A^k · X
+            for k in range(2, self.order + 1):
+                x2 = self.nconv(x1, a)
                 out.append(x2)
                 x1 = x2
-        #out里有7个16,32,792,12矩阵    3个1 30 32 矩阵
 
-        # h = torch.cat(out,dim=1) #某一次进来这个forward：16,224,792,12，另一次：16,32,792,7
-        # h = torch.cat(out,dim=-1) #1 30 96    1 30 6
-        # h = torch.cat(out,dim=-2) #1 30 96    1 30 6
-        # h = torch.cat(out,dim=-2).permute(0, 2, 1, 3) #1 30 96    1 30 6 考虑时间维度扩充   1 4 30 t
-        h = torch.cat(out,dim=-2).permute(0, 3, 1, 2) #1 30 96    1 30 6 考虑时间维度扩充   1 4 30 t
-        # h = self.mlp(h) #1 30 32
-        # h = F.relu(self.mlp(h)) #1 30 32     1 30 1
-        # h = F.relu(self.mlp(h)).permute(0, 2, 1, 3) #1 node out_dim t
-        h = F.relu(self.mlp(h)).permute(0, 3, 1, 2) #1 node out_dim t
-        # 上一行实现应该是有问题的，原文公式三个W是不一样的，但是这里相当于三个W用一个W去搞了！！而且意义不单止是这样。
-        #具体是：原文是直接各个相加再对加进行权重映射调整，而这里是直接对所有的各个进行加权求和，目测两者效果应该差不太多，但后者参数量是三分之一的W。
-        # if self.dropout is not None:
-        #     h = F.dropout(h, self.dropout, training=self.training)
+        # Concatenate along feature dimension, then permute for linear projection
+        h = torch.cat(out, dim=-2).permute(0, 3, 1, 2)  # (B, T, N, C_concat)
+        h = F.relu(self.mlp(h)).permute(0, 3, 1, 2)     # (B, N, c_out, T)
         return h
 
 
 class T_cheby_conv_ds(nn.Module):
-    '''
-    x : [batch_size, feat_in, num_node ,tem_size] - input of all time step
-    nSample : number of samples = batch_size
-    nNode : number of node in graph
-    tem_size: length of temporal feature
-    c_in : number of input feature
-    c_out : number of output feature
-    adj : laplacian
-    K : size of kernel(number of cheby coefficients)
-    W : cheby_conv weight [K * feat_in, feat_out]
-    '''
+    """Chebyshev spectral GCN with integrated temporal (1-D) convolution.
 
-    def __init__(self, c_in, c_out, K, Kt): #Kt是时间维度的卷积核size，用于提取时间维度特征
+    Computes K-order Chebyshev graph convolution, then applies a Conv2d
+    kernel along the time dimension to extract spatio-temporal features.
+
+    Tensor shape convention:
+        x       : (batch, feat_in, num_node, tem_size)
+        adj     : (batch, num_node, num_node)  — dynamic Laplacian
+        output  : (batch, c_out, num_node, reduced_tem_size)
+
+    Args:
+        c_in (int): Input feature channels.
+        c_out (int): Output feature channels.
+        K (int): Number of Chebyshev polynomial orders.
+        Kt (int): Temporal convolution kernel size.
+    """
+
+    def __init__(self, c_in, c_out, K, Kt):
         super(T_cheby_conv_ds, self).__init__()
-        c_in_new = (K) * c_in
-        self.conv1 = nn.Conv2d(c_in_new, c_out, kernel_size=(1, Kt), padding=(0, 1),
-                            stride=(1, 1), bias=True)
+        c_in_new = K * c_in   # Channels expand after K-order Chebyshev expansion
+        self.conv1 = nn.Conv2d(
+            c_in_new, c_out,
+            kernel_size=(1, Kt), padding=(0, 1), stride=(1, 1), bias=True
+        )
         self.K = K
 
     def forward(self, x, adj):
-        # x 32 64 170 60   adj 32 170 170
+        """Forward pass: Chebyshev expansion → spatial conv → temporal conv.
+
+        Args:
+            x   (Tensor): (B, C_in, N, T)
+            adj (Tensor): (B, N, N) — dynamic or pre-computed Laplacian
+
+        Returns:
+            Tensor: (B, C_out, N, T')
+        """
         nSample, feat_in, nNode, length = x.shape
 
+        # Build Chebyshev basis matrices up to order K
         Ls = []
         L1 = adj
-        L0 = torch.eye(nNode).repeat(nSample, 1, 1).cuda()
+        L0 = torch.eye(nNode).repeat(nSample, 1, 1).cuda()  # Identity (L_0)
         Ls.append(L0)
         Ls.append(L1)
         for k in range(2, self.K):
-            L2 = 2 * torch.matmul(adj, L1) - L0
+            L2 = 2 * torch.matmul(adj, L1) - L0    # Chebyshev recurrence
             L0, L1 = L1, L2
             Ls.append(L2)
 
-        Lap = torch.stack(Ls, 1)  # [B, K,nNode, nNode]
-        # print(Lap)
-        Lap = Lap.transpose(-1, -2)  # 32 3 170 170
-        x = torch.einsum('bcnl,bknq->bckql', x, Lap).contiguous()  # 32 64 3 170 60 相当于分别用3个邻接矩阵进行3次图卷积
-        x = x.view(nSample, -1, nNode, length)  # 32 192 170 60
-        out = self.conv1(x)  # 32 128 170 60 由于卷积核的设计，这里把时间维度也卷了
+        Lap = torch.stack(Ls, 1)            # (B, K, N, N)
+        Lap = Lap.transpose(-1, -2)         # Transpose for proper einsum orientation
+
+        # Apply K-order graph convolution in parallel
+        x   = torch.einsum('bcnl,bknq->bckql', x, Lap).contiguous()  # (B, C, K, N, T)
+        x   = x.view(nSample, -1, nNode, length)                      # (B, C*K, N, T)
+        out = self.conv1(x)                                            # (B, C_out, N, T')
         return out
 
 
 class cheby_conv_ds(nn.Module):
-    '''
-    x : [batch_size, feat_in, num_node ,tem_size] - input of all time step
-    nSample : number of samples = batch_size
-    nNode : number of node in graph
-    tem_size: length of temporal feature
-    c_in : number of input feature
-    c_out : number of output feature
-    adj : laplacian
-    K : size of kernel(number of cheby coefficients)
-    W : cheby_conv weight [K * feat_in, feat_out]
-    '''
+    """Chebyshev spectral GCN — spatial only (no temporal convolution).
 
-    def __init__(self, c_in, c_out, K=1, device='cpu'): #取消了Kt，不包含时间维度卷积
+    Same Chebyshev expansion as T_cheby_conv_ds, but the Conv2d kernel is
+    (1, 1), so the time dimension passes through unchanged.
+
+    Tensor shape convention:
+        x       : (batch, feat_in, num_node, tem_size)
+        adj     : (batch, num_node, num_node)
+        output  : (batch, c_out, num_node, tem_size)
+
+    Args:
+        c_in (int): Input feature channels.
+        c_out (int): Output feature channels.
+        K (int): Number of Chebyshev polynomial orders (default 1).
+        device (str): Torch device string.
+    """
+
+    def __init__(self, c_in, c_out, K=1, device='cpu'):
         super(cheby_conv_ds, self).__init__()
-        c_in_new = (K) * c_in
-        self.conv1 = nn.Conv2d(c_in_new, c_out, kernel_size=(1, 1),
-                            stride=(1, 1), bias=True)
-        self.K = K
+        c_in_new = K * c_in
+        self.conv1 = nn.Conv2d(
+            c_in_new, c_out,
+            kernel_size=(1, 1), stride=(1, 1), bias=True
+        )
+        self.K      = K
         self.device = device
 
     def forward(self, x, adj):
-        # x 32 64 170 60   adj 32 170 170
-        x = x.permute(0, 2, 1, 3)
+        """Forward pass: permute → Chebyshev expansion → 1×1 spatial conv.
+
+        Args:
+            x   (Tensor): (B, N, C_in, T) — note node dimension is second here
+            adj (Tensor): (B, N, N)
+
+        Returns:
+            Tensor: (B, N, C_out, T)
+        """
+        x = x.permute(0, 2, 1, 3)  # Reorder to (B, C_in, N, T)
         nSample, feat_in, nNode, length = x.shape
 
+        # Build Chebyshev basis matrices
         Ls = []
         L1 = adj
-        # L0 = torch.eye(nNode).repeat(nSample, 1, 1).cuda()
         L0 = torch.eye(nNode).repeat(nSample, 1, 1).to(self.device)
         Ls.append(L0)
         Ls.append(L1)
@@ -330,374 +525,573 @@ class cheby_conv_ds(nn.Module):
             L0, L1 = L1, L2
             Ls.append(L2)
 
-        Lap = torch.stack(Ls, 1)  # [B, K,nNode, nNode]
-        # print(Lap)
-        Lap = Lap.transpose(-1, -2)  # 32 3 170 170
-        x = torch.einsum('bcnl,bknq->bckql', x, Lap).contiguous()  # 32 64 3 170 60 相当于分别用3个邻接矩阵进行3次图卷积
-        x = x.view(nSample, -1, nNode, length)  # 32 192 170 60
-        out = self.conv1(x)  # 32 128 170 60
+        Lap = torch.stack(Ls, 1)        # (B, K, N, N)
+        Lap = Lap.transpose(-1, -2)
+
+        # K-order graph convolution + reshape
+        x   = torch.einsum('bcnl,bknq->bckql', x, Lap).contiguous()
+        x   = x.view(nSample, -1, nNode, length)
+        out = self.conv1(x)             # (B, C_out, N, T)
         return out
 
 
+# =============================================================================
+# Section 3 — Adaptive (Learnable) Adjacency Matrix
+# =============================================================================
+
 class multi_head_A(nn.Module):
-    def __init__(self, head=4, node_embedding=10, num_nodes=None, device='cuda', epsilon=1e-8, aggregate=False):
-        super(multi_head_A,self).__init__()
-        self.head = head
-        self.nodevec1 = nn.Parameter(torch.randn(head, num_nodes, node_embedding).to(device), requires_grad=True).to(device) #We randomly initialize node embeddings by a normal distribution with a size of 10.
-        self.nodevec2 = nn.Parameter(torch.randn(head, node_embedding, num_nodes).to(device), requires_grad=True).to(device)
-        # self.weight_A = nn.Parameter(torch.randn(head).to(device), requires_grad=True).to(device)
-        self.epsilon = epsilon
+    """Multi-head learnable adjacency matrix for adaptive GCN.
+
+    Learns H independent (N × N) adjacency matrices via node embedding
+    outer products, then normalises each by its row sums (degree normalisation).
+
+    When `aggregate=True`, the H heads are averaged into a single fused matrix,
+    which is returned alongside the per-head matrices.
+
+    Args:
+        head (int): Number of attention heads (independent adjacency matrices).
+        node_embedding (int): Embedding dimension for each node.
+        num_nodes (int): Total number of nodes in the graph.
+        device (str/torch.device): Device for parameter tensors.
+        epsilon (float): Small regulariser to prevent division by zero.
+        aggregate (bool): If True, also return a mean-aggregated adjacency.
+    """
+
+    def __init__(self, head=4, node_embedding=10, num_nodes=None,
+                 device='cuda', epsilon=1e-8, aggregate=False):
+        super(multi_head_A, self).__init__()
+        self.head      = head
+        # Learnable node embedding vectors (one pair per head)
+        self.nodevec1  = nn.Parameter(
+            torch.randn(head, num_nodes, node_embedding).to(device),
+            requires_grad=True
+        ).to(device)
+        self.nodevec2  = nn.Parameter(
+            torch.randn(head, node_embedding, num_nodes).to(device),
+            requires_grad=True
+        ).to(device)
+        self.epsilon   = epsilon
         self.aggregate = aggregate
 
     def forward(self, input=None):
-        # adp = F.softmax(F.relu(torch.mm(self.nodevec1, self.nodevec2)), dim=1) #(792,792)，nodevec1(792,10), nodevec1(10,792),注意每次forward完由于更新了参数（包括nodevec1和nodevec2参数），所以每次运行这里所得的adp值都不一样，一直在进步
-        # 下面是第二种激活法，将softmax替换为norm行归一化
-        # adp = F.relu(torch.mm(self.nodevec1, self.nodevec2))  # (792,792)，nodevec1(792,10), nodevec1(10,792),注意每次forward完由于更新了参数（包括nodevec1和nodevec2参数），所以每次运行这里所得的adp值都不一样，一直在进步
+        """Compute the (optionally aggregated) multi-head adjacency matrix.
 
-        #法一：softmax
-        # adp = F.softmax(F.relu(torch.einsum('hnc,hcm->hnm', (self.nodevec1, self.nodevec2))), dim=-1) #矩阵乘法AX,得到(head, num_nodes, num_nodes)
-        #法二：norm
-        adp = F.relu(torch.einsum('hnc,hcm->hnm', (self.nodevec1, self.nodevec2))) #矩阵乘法AX,得到(head, num_nodes, num_nodes)
-        d = 1 / (torch.sum(adp, -1) + self.epsilon) #1e-8
-        # d = 1 / (torch.sum(adp, -1)) #1e-8
-        D = torch.diag_embed(d)
-        ### adp = torch.matmul(D, adp)
-        adp = torch.einsum('hnc,hcm->hnm', (D, adp)) #(head, num_nodes, num_nodes)
+        Returns:
+            adp (Tensor): Per-head adjacency matrices (H, N, N).
+            adp_agg (Tensor, optional): Mean-aggregated matrix (1, N, N),
+                                        returned only when aggregate=True.
+        """
+        # Compute raw attention scores via outer product of node embeddings
+        # adp[h, i, j] = ReLU(nodevec1[h,i,:] @ nodevec2[h,:,j])
+        adp = F.relu(torch.einsum('hnc,hcm->hnm', (self.nodevec1, self.nodevec2)))
 
-        # if input is not None:
-        #     adp_input = F.softmax((input.squeeze(0) * input.squeeze(0).T).unsqueeze(0), dim=1)
-        #     adp = torch.concat((adp, adp_input), dim=0)
+        # Degree-based row normalisation: D^{-1} · A
+        d = 1 / (torch.sum(adp, -1) + self.epsilon)  # Inverse degree
+        D = torch.diag_embed(d)                       # Diagonal degree matrix
+        adp = torch.einsum('hnc,hcm->hnm', (D, adp)) # Normalised adjacency
 
         if self.aggregate:
-            adp_agg = torch.mean(adp, dim=0, keepdim=True) #平均融合
-            # weight_A = F.softmax(self.weight_A) #自适应融合
-            # adp_agg = torch.sum(torch.einsum('hnm,h->hnm', (adp, weight_A)), dim=0, keepdim=True)
+            adp_agg = torch.mean(adp, dim=0, keepdim=True)   # Average over heads
             return adp.contiguous(), adp_agg.contiguous()
         else:
             return adp.contiguous()
 
 
+# =============================================================================
+# Section 4 — Utility: Load Pre-computed Adjacency Matrix
+# =============================================================================
+
 def load_adj(path):
+    """Load a pre-computed adjacency matrix from a CSV file.
+
+    The CSV is expected to have no header row; each row represents one
+    row of the adjacency matrix.
+
+    Args:
+        path (str): Path to the CSV file containing the adjacency matrix.
+
+    Returns:
+        numpy.ndarray: The adjacency matrix as a 2D NumPy array.
+    """
     import pandas as pd
     load_data = pd.read_csv(path, header=None)
-    # return torch.tensor(load_data.values, requires_grad=True).
     return load_data.values
 
+
+# =============================================================================
+# Section 4 (cont.) — Temporal Feature Extractor: GRU
+# =============================================================================
+
 class GRU(nn.Module):
+    """GRU-based temporal feature extractor for graph time-series data.
+
+    Projects each node's time-series features individually through a GRU,
+    then collapses the time dimension via a 1-D Conv2d to produce a compact
+    spatial-temporal embedding.
+
+    Input shape  : (B, C_in=1, N, T)
+    Output shape : (B, C_out, N, 1)
+
+    Args:
+        length (int): Sequence length (number of time steps).
+        in_dim (int): Input feature dimension per time step.
+        hidden_dim (int): GRU hidden state size.
+        out_dim (int): Output feature dimension after temporal collapse.
+        device (str): Torch device string.
+    """
+
     def __init__(self, length=12, in_dim=1, hidden_dim=32, out_dim=12, device='cuda'):
         super(GRU, self).__init__()
-        self.device = device
-        self.gru = nn.GRU(in_dim, hidden_dim, batch_first=True)  # b*n,l,c
-        self.c_out = hidden_dim
-        tem_size = length
-        self.tem_size = tem_size
+        self.device  = device
+        self.gru     = nn.GRU(in_dim, hidden_dim, batch_first=True)  # (B*N, T, C)
+        self.c_out   = hidden_dim
+        self.tem_size = length
 
-        self.conv1 = nn.Conv2d(hidden_dim, out_dim, kernel_size=(1, tem_size),
-                            stride=(1, 1), bias=True)
+        # Collapse the time dimension from T to 1
+        self.conv1 = nn.Conv2d(
+            hidden_dim, out_dim,
+            kernel_size=(1, length), stride=(1, 1), bias=True
+        )
 
     def forward(self, input):
-        x = input  # (16,1,792,12)
+        """Forward pass: reshape → GRU → reshape → temporal Conv2d.
+
+        Args:
+            input (Tensor): (B, C_in, N, T)
+
+        Returns:
+            Tensor: (B, C_out, N, 1) — temporal dimension collapsed to 1.
+        """
+        x     = input                            # (B, 1, N, T)
         shape = x.shape
-        h = Variable(torch.zeros((1, shape[0] * shape[2], self.c_out))).to(self.device)  # 1,12672,32
-        hidden = h
 
-        x = x.permute(0, 2, 3, 1).contiguous().view(shape[0] * shape[2], shape[3], shape[1])  # 12672,12,1
-        x, hidden = self.gru(x,hidden)  # 12672,12,32，注意输入特征1维，输出特征32维。和1,12672，32，hidden就是最后一个gru cell输出的h，总共有12个cell（因为window size是12）
-        x = x.view(shape[0], shape[2], shape[3], self.c_out).permute(0, 3, 1, 2).contiguous()  # 16,32,792,12，输入特征从1变为32
-        x = self.conv1(x)  # b,c,n,l #16,12,792,1,即特征维度32变12,序列长度12变为1   b d n
+        # Initialise GRU hidden state
+        h = Variable(torch.zeros((1, shape[0] * shape[2], self.c_out))).to(self.device)
 
-        # x = x[:, -1, :].view(shape[0], shape[2], self.c_out)  #b n d'
-        # return x, hidden[0], hidden[0]
+        # Reshape for batch GRU: treat each (sample, node) pair as a sequence
+        x = x.permute(0, 2, 3, 1).contiguous().view(
+            shape[0] * shape[2], shape[3], shape[1]
+        )  # (B*N, T, C_in)
+
+        x, hidden = self.gru(x, h)  # (B*N, T, hidden_dim)
+
+        # Restore spatial dimensions and apply temporal convolution
+        x = x.view(shape[0], shape[2], shape[3], self.c_out).permute(
+            0, 3, 1, 2
+        ).contiguous()           # (B, hidden_dim, N, T)
+        x = self.conv1(x)        # (B, out_dim, N, 1)
         return x
 
 
-class ANet_GCN(nn.Module):
-    def __init__(self, o_dim, a_dim, cfg, device='cpu'): #cuda or cpu
-        super(ANet_GCN, self).__init__()
-        self.o_dim = o_dim
-        self.start_dim = cfg.start_dim
-        self.GCN_out_dim = cfg.GCN_out_dim
-        self.num_nodes = cfg.num_nodes
-        self.device = device
-        self.adaptive_GCN = cfg.adaptive_GCN
-        self.multi_head_fuse = cfg.multi_head_fuse
-        self.GCN_layer = cfg.GCN_layer
-        self.hidden_dim_a = cfg.hidden_dim_a
+# =============================================================================
+# Section 5 — GCN-Augmented Actor and Critic Networks
+# =============================================================================
 
-        # self.GCN_layer = 1
-        # if self.entropy_compare is not None:
-        self.adp = None
+class ANet_GCN(nn.Module):
+    """GCN-augmented Actor network.
+
+    Encodes the agent's state observation through a graph convolutional
+    backbone that captures inter-agent topology, then maps the resulting
+    embedding to a bounded action output.
+
+    Architecture:
+        1. Feature lifting      : Conv2d (1 → start_dim)
+        2. Adaptive adjacency   : multi_head_A (if adaptive_GCN=True)
+        3. Graph convolution    : multi_gcn or cheby_conv_ds (1 or 2 layers)
+        4. Temporal aggregation : Conv2d TCN or GRU (if time_step > 1)
+        5. Action output        : Linear → tanh
+
+    Args:
+        o_dim (int): Observation (state) dimensionality.
+        a_dim (int): Action dimensionality.
+        cfg: Configuration object with GCN hyper-parameters:
+             start_dim, GCN_out_dim, num_nodes, adaptive_GCN,
+             multi_head_fuse, GCN_layer, hidden_dim_a, supports,
+             head_num, node_embedding, epsilon, time_step, TCN_out_dim,
+             GCN_model ('DGCN' or 'GWNET').
+        device (str): Torch device string.
+    """
+
+    def __init__(self, o_dim, a_dim, cfg, device='cpu'):
+        super(ANet_GCN, self).__init__()
+
+        # -------------------------------------------------------------------
+        # Read GCN hyper-parameters from config
+        # -------------------------------------------------------------------
+        self.o_dim          = o_dim
+        self.start_dim      = cfg.start_dim          # Initial feature lifting dim
+        self.GCN_out_dim    = cfg.GCN_out_dim         # GCN output feature dim
+        self.num_nodes      = cfg.num_nodes           # Number of graph nodes
+        self.device         = device
+        self.adaptive_GCN   = cfg.adaptive_GCN        # Learn the adjacency matrix?
+        self.multi_head_fuse = cfg.multi_head_fuse    # Aggregate multi-head A?
+        self.GCN_layer      = cfg.GCN_layer           # Number of GCN layers (1 or 2)
+        self.hidden_dim_a   = cfg.hidden_dim_a        # Optional hidden layer before action out
+
+        # -------------------------------------------------------------------
+        # Initialise adaptive adjacency matrix attributes
+        # -------------------------------------------------------------------
+        self.adp      = None
         self.adp_fuse = None
+
+        # -------------------------------------------------------------------
+        # Static adjacency matrix (loaded from CSV if supports=True)
+        # -------------------------------------------------------------------
         if cfg.supports is False:
             self.supports = []
         else:
-            # data_path = r'../data/adjacency_P_self_30.csv' if self.num_nodes == 30 else r'../data/adjacency_P_self_57.csv'
-            data_path = r'../data/adjacency_P_self_{}.csv'.format(self.num_nodes)
-            self.supports = [torch.tensor(load_adj(data_path), requires_grad=False).float().to(device)] #True
+            data_path    = r'../data/adjacency_P_self_{}.csv'.format(self.num_nodes)
+            self.supports = [
+                torch.tensor(load_adj(data_path), requires_grad=False).float().to(device)
+            ]
 
+        # -------------------------------------------------------------------
+        # Determine total number of adjacency matrices (support set length)
+        # -------------------------------------------------------------------
         if self.multi_head_fuse:
-            head_num_multigcn = 1
+            head_num_multigcn = 1           # Aggregated to a single matrix
         else:
-            head_num_multigcn = cfg.head_num
-        supports_len = 1 if (cfg.supports is True and cfg.adaptive_GCN is False) \
-            else (1 + head_num_multigcn) if (cfg.supports is True and cfg.adaptive_GCN is True) \
+            head_num_multigcn = cfg.head_num  # One matrix per head
+
+        # Count = static + adaptive (per-head or aggregated)
+        supports_len = (
+            1 if (cfg.supports is True and cfg.adaptive_GCN is False)
+            else (1 + head_num_multigcn) if (cfg.supports is True and cfg.adaptive_GCN is True)
             else head_num_multigcn
+        )
 
         if self.dynamic_GCN is True:
-            supports_len += 1
+            supports_len += 1  # Additional batch-wise dynamic adjacency
 
-        #if (cfg.supports is False and cfg.adaptive_GCN is True)
-
-        self.time_step = cfg.time_step
+        self.time_step   = cfg.time_step
         self.TCN_out_dim = cfg.TCN_out_dim
 
-        # self.fc0 = nn.Linear(1, self.start_dim)
-        self.fc0 = nn.Conv2d(1, self.start_dim, kernel_size=(1, 1), stride=(1, 1), bias=True) #4维向量扩充
+        # -------------------------------------------------------------------
+        # Feature lifting layer (1 → start_dim channels)
+        # -------------------------------------------------------------------
+        self.fc0 = nn.Conv2d(1, self.start_dim, kernel_size=(1, 1), stride=(1, 1), bias=True)
+
+        # -------------------------------------------------------------------
+        # Action output layers (with optional hidden layer)
+        # -------------------------------------------------------------------
         if self.hidden_dim_a is not None:
-            self.fc1 = nn.Linear(self.GCN_out_dim * self.num_nodes, self.hidden_dim_a)
+            self.fc1        = nn.Linear(self.GCN_out_dim * self.num_nodes, self.hidden_dim_a)
             self.action_out = nn.Linear(self.hidden_dim_a, a_dim)
         else:
-            # self.action_out = nn.Linear(self.GCN_out_dim * self.num_nodes, a_dim)
             self.action_out = nn.Linear(self.TCN_out_dim * self.num_nodes, a_dim)
-            # self.action_out = nn.Linear(self.TCN_out_dim * self.num_nodes * self.time_step, a_dim)
 
-        # self.fc1 = nn.Linear(o_dim, 64) #注意输入args.obs_shape[agent_id]
-        # self.fc2 = nn.Linear(64, 64)
+        # -------------------------------------------------------------------
+        # Graph convolution backbone
+        # -------------------------------------------------------------------
         self.GCN_model = cfg.GCN_model
         if self.GCN_model == 'DGCN':
-            # self.gconv = T_cheby_conv_ds(c_out, 2 * c_out, K, Kt)(self.start_dim, self.GCN_out_dim, support_len=supports_len, dynamic_GCN=self.dynamic_GCN)  # dropout None or 0.x
-            self.gconv = cheby_conv_ds(self.start_dim, self.GCN_out_dim, K=2, device=self.device) #这个K就是multi_gcn里的order+1
+            # Chebyshev GCN (K=2 polynomial orders, spatial only)
+            self.gconv = cheby_conv_ds(
+                self.start_dim, self.GCN_out_dim, K=2, device=self.device
+            )
         elif self.GCN_model == 'GWNET':
-            self.gconv = multi_gcn(self.start_dim, self.GCN_out_dim, order=1, support_len=supports_len, dynamic_GCN=self.dynamic_GCN)  # dropout None or 0.x
+            # WaveNet-style multi-order GCN
+            self.gconv = multi_gcn(
+                self.start_dim, self.GCN_out_dim,
+                order=1, support_len=supports_len, dynamic_GCN=self.dynamic_GCN
+            )
 
-        # self.gconv1 = multi_gcn(self.GCN_out_dim, self.GCN_out_dim, support_len=supports_len, dynamic_GCN=self.dynamic_GCN)  # dropout None or 0.x
-        self.gconv1 = None
-        # self.fc3 = nn.Linear(self.GCN_out_dim*self.num_nodes, cfg.hidden_dim)
+        self.gconv1 = None   # Placeholder for optional second GCN layer
 
-        # self.action_out = nn.Linear(self.GCN_out_dim*self.num_nodes, a_dim)
+        # -------------------------------------------------------------------
+        # Adaptive adjacency module (multi-head learnable A)
+        # -------------------------------------------------------------------
+        self.multi_head_A = multi_head_A(
+            head=cfg.head_num, node_embedding=cfg.node_embedding,
+            num_nodes=self.num_nodes, device=device,
+            epsilon=cfg.epsilon, aggregate=self.multi_head_fuse
+        )
 
-        self.multi_head_A = multi_head_A(head=cfg.head_num, node_embedding=cfg.node_embedding, num_nodes=self.num_nodes, device=device, epsilon=cfg.epsilon, aggregate=self.multi_head_fuse)
-
-        # self.TCN=nn.Conv2d(self.GCN_out_dim * self.num_nodes, self.GCN_out_dim * self.num_nodes, kernel_size=(1, self.time_step), stride=(1,1), bias=True)
-        # self.TCN = nn.Linear(self.time_step, 1)
-        self.TCN = nn.Conv2d(self.GCN_out_dim, self.TCN_out_dim, kernel_size=(1, self.time_step),padding=(0,0),
-                          stride=(1,1), bias=True)
-        # self.TCN = nn.Conv2d(self.GCN_out_dim, self.TCN_out_dim, kernel_size=(1, 3),padding=(0,1),
-        #                   stride=(1,1), bias=True)
-        self.gru = GRU(length=self.time_step, in_dim=self.GCN_out_dim, hidden_dim=self.GCN_out_dim * 2, out_dim=self.TCN_out_dim, device=self.device)
-
+        # -------------------------------------------------------------------
+        # Temporal aggregation: Conv2d TCN or GRU
+        # -------------------------------------------------------------------
+        # TCN collapses all T time steps into 1 in a single strided convolution
+        self.TCN = nn.Conv2d(
+            self.GCN_out_dim, self.TCN_out_dim,
+            kernel_size=(1, self.time_step), padding=(0, 0), stride=(1, 1), bias=True
+        )
+        self.gru = GRU(
+            length=self.time_step, in_dim=self.GCN_out_dim,
+            hidden_dim=self.GCN_out_dim * 2, out_dim=self.TCN_out_dim, device=self.device
+        )
 
         self.TCN_adj = nn.Linear(self.time_step, 1)
-
-        self.LSTM = nn.LSTM(self.num_nodes, self.num_nodes, batch_first=True)  # b*n,l,c
-
+        self.LSTM    = nn.LSTM(self.num_nodes, self.num_nodes, batch_first=True)
 
     def forward(self, x):
-        #x: b node*t
-        # x = self.bn(x)
+        """Forward pass: reshape → lift → GCN → TCN → action.
+
+        Args:
+            x (Tensor): Flattened state (B, num_nodes * time_step).
+
+        Returns:
+            Tensor: Action values in [-1, 1], shape (B, a_dim).
+        """
+        # -------------------------------------------------------------------
+        # Reshape flat input into graph-structured tensor (B, N, C=1, T)
+        # -------------------------------------------------------------------
         if self.time_step == 1:
-            x = x.reshape(-1, self.num_nodes, 1, 1)  #（b node d 1）
+            x = x.reshape(-1, self.num_nodes, 1, 1)            # (B, N, 1, 1)
         elif self.time_step > 1:
-            x = x.unsqueeze(-1).reshape(-1, self.num_nodes, 1, self.time_step) #（b node d t）
+            x = x.unsqueeze(-1).reshape(-1, self.num_nodes, 1, self.time_step)  # (B, N, 1, T)
 
-
+        # -------------------------------------------------------------------
+        # Feature lifting: expand C from 1 → start_dim
+        # -------------------------------------------------------------------
         if self.start_dim > 1:
-            x = F.relu(self.fc0(x)) #(b,node,start_dim) ，由于时间维度扩充，现变为(b,node,start_dim，t)
+            x = F.relu(self.fc0(x))  # (B, N, start_dim, T)
 
-        # calculate the current adaptive adj matrix once per iteration
-        new_supports = None #每次forward，new_supports都被清空了，注意每次forward完(经历一个batch数据，称为iteration)后都接backward更新参数的
-        # if self.supports is not None:
+        # -------------------------------------------------------------------
+        # Compute (adaptive) adjacency matrix for this forward pass
+        # -------------------------------------------------------------------
+        new_supports = None
         if self.adaptive_GCN:
             if not self.multi_head_fuse:
-                self.adp = self.multi_head_A(x if self.adaptive_GCN else None) #(head,792,792),只要list(adp)即可转换为长度为4，元素为(792,792)的矩阵列表
+                # Per-head adjacency (H independent N×N matrices)
+                self.adp     = self.multi_head_A(x if self.adaptive_GCN else None)
                 new_supports = self.supports + list(self.adp)
-                # self.adp = torch.concat((self.supports[0].unsqueeze(0), self.adp),dim=0)
             else:
+                # Aggregated adjacency (1 fused N×N matrix from H heads)
                 self.adp, self.adp_fuse = self.multi_head_A(x if self.adaptive_GCN else None)
                 new_supports = self.supports + list(self.adp_fuse)
         else:
-            new_supports = self.supports
-        # x = self.gconv(x, new_supports).reshape(-1, self.start_dim*self.num_nodes)  #(b,node,start_dim)  #reshape (b,node*start_dim)
+            new_supports = self.supports  # Use only the static pre-computed adjacency
 
-
+        # -------------------------------------------------------------------
+        # Graph Convolution (1 or 2 layers)
+        # -------------------------------------------------------------------
         if self.GCN_layer < 2:
-            # x = F.relu(self.gconv(x, new_supports).reshape(-1, self.GCN_out_dim*self.num_nodes))  #(b,node,GCN_out_dim)  #reshape (b,node*start_dim)
             x = F.relu(self.gconv(x, new_supports))
             if self.time_step == 1:
-                x = x.reshape(-1, self.GCN_out_dim * self.num_nodes)  #时间维度是1，直接忽略
+                # No temporal dimension to aggregate — flatten directly
+                x = x.reshape(-1, self.GCN_out_dim * self.num_nodes)
             elif self.time_step > 1:
-                # x = x.reshape(-1, self.GCN_out_dim * self.num_nodes, self.time_step)
-                # x = self.TCN(x).squeeze(-1) #时间维度大于1，先时间卷积提取时间特征，
-
-                x = x.permute(0, 1, 3, 2)
-                # x = F.relu(self.TCN(x)).squeeze(-1).reshape(-1, self.GCN_out_dim * self.num_nodes)
-                x = F.relu(self.TCN(x)).squeeze(-1).reshape(-1, self.TCN_out_dim * self.num_nodes)
-                # x = F.relu(self.TCN(x)).reshape(-1, self.TCN_out_dim * self.num_nodes * self.time_step)
-                # x = self.gru(x).squeeze(-1).reshape(-1, self.TCN_out_dim * self.num_nodes)
-
+                # Aggregate time dimension using TCN (strided 1-D conv)
+                x = x.permute(0, 1, 3, 2)   # Reorder dims for TCN kernel
+                x = F.relu(self.TCN(x)).squeeze(-1).reshape(
+                    -1, self.TCN_out_dim * self.num_nodes
+                )
         else:
-            x = F.relu(self.gconv(x, new_supports))
+            # Two GCN layers with residual connection
+            x        = F.relu(self.gconv(x, new_supports))
             residual = x
-            x = F.relu(self.gconv1(x, new_supports))
-            x = (x + residual).reshape(-1, self.GCN_out_dim * self.num_nodes)
+            x        = F.relu(self.gconv1(x, new_supports))
+            x        = (x + residual).reshape(-1, self.GCN_out_dim * self.num_nodes)
 
-        # x = F.relu(self.fc2(x))
-        # x = F.relu(self.fc3(x))
-
+        # -------------------------------------------------------------------
+        # Optional hidden FC layer before action output
+        # -------------------------------------------------------------------
         if self.hidden_dim_a is not None:
             x = F.relu(self.fc1(x))
 
+        # -------------------------------------------------------------------
+        # Action output — squashed to [-1, 1] via tanh
+        # -------------------------------------------------------------------
         actions = torch.tanh(self.action_out(x))
 
-        if torch.isnan(actions).any(): # 有一个True（非NAN）则都为 True
-            print('error nan:', )
+        if torch.isnan(actions).any():
+            print('error nan: NaN detected in actor output!')
+
         return actions
 
 
-
 class CNet_GCN(nn.Module):
-    def __init__(self, s_dim, a_dim, cfg, device='cpu'):
-        super(CNet_GCN,self).__init__()
-        self.s_dim = s_dim
-        self.start_dim = cfg.start_dim
-        self.hidden_dim = cfg.hidden_dim
-        self.GCN_out_dim = cfg.GCN_out_dim
-        self.num_nodes = cfg.num_nodes
-        self.device = device
-        self.adaptive_GCN = cfg.adaptive_GCN
-        self.multi_head_fuse = cfg.multi_head_fuse
-        self.GCN_layer = cfg.GCN_layer
+    """GCN-augmented Critic network.
 
-        # self.GCN_layer = 1
-        self.adp = None
+    Encodes the (joint or individual) state observation through the same
+    GCN backbone as ANet_GCN, concatenates the action, and outputs a
+    scalar Q-value.
+
+    Architecture:
+        1. Feature lifting      : Conv2d (1 → start_dim)
+        2. Adaptive adjacency   : multi_head_A (if adaptive_GCN=True)
+        3. Graph convolution    : multi_gcn or cheby_conv_ds
+        4. Temporal aggregation : Conv2d TCN or GRU (if time_step > 1)
+        5. Action fusion        : concat(GCN_out, action) → Linear → Q-value
+
+    Args:
+        s_dim (int): State (observation) dimensionality passed to the GCN.
+        a_dim (int): Action dimensionality.
+        cfg: Same configuration object as ANet_GCN.
+        device (str): Torch device string.
+    """
+
+    def __init__(self, s_dim, a_dim, cfg, device='cpu'):
+        super(CNet_GCN, self).__init__()
+
+        # -------------------------------------------------------------------
+        # Read GCN hyper-parameters from config
+        # -------------------------------------------------------------------
+        self.s_dim          = s_dim
+        self.start_dim      = cfg.start_dim
+        self.hidden_dim     = cfg.hidden_dim     # Optional hidden dim before Q output
+        self.GCN_out_dim    = cfg.GCN_out_dim
+        self.num_nodes      = cfg.num_nodes
+        self.device         = device
+        self.adaptive_GCN   = cfg.adaptive_GCN
+        self.multi_head_fuse = cfg.multi_head_fuse
+        self.GCN_layer      = cfg.GCN_layer
+
+        # -------------------------------------------------------------------
+        # Adaptive adjacency attributes
+        # -------------------------------------------------------------------
+        self.adp      = None
         self.adp_fuse = None
+
+        # -------------------------------------------------------------------
+        # Static adjacency matrix
+        # -------------------------------------------------------------------
         if cfg.supports is False:
             self.supports = []
         else:
-            # data_path = r'../data/adjacency_P_self_30.csv' if self.num_nodes == 30 else r'../data/adjacency_P_self_57.csv'
-            data_path = r'../data/adjacency_P_self_{}.csv'.format(self.num_nodes)
-            self.supports = [torch.tensor(load_adj(data_path), requires_grad=False).float().to(device)]
+            data_path    = r'../data/adjacency_P_self_{}.csv'.format(self.num_nodes)
+            self.supports = [
+                torch.tensor(load_adj(data_path), requires_grad=False).float().to(device)
+            ]
 
+        # -------------------------------------------------------------------
+        # Support set length (mirrors ANet_GCN logic)
+        # -------------------------------------------------------------------
         if self.multi_head_fuse:
             head_num_multigcn = 1
         else:
             head_num_multigcn = cfg.head_num
-        # supports_len = 1 if (cfg.supports is False or cfg.adaptive_GCN is False) else 1+cfg.head_num
-        supports_len = 1 if (cfg.supports is True and cfg.adaptive_GCN is False) \
-            else (1 + head_num_multigcn) if (cfg.supports is True and cfg.adaptive_GCN is True) \
+
+        supports_len = (
+            1 if (cfg.supports is True and cfg.adaptive_GCN is False)
+            else (1 + head_num_multigcn) if (cfg.supports is True and cfg.adaptive_GCN is True)
             else head_num_multigcn
-        # if (cfg.supports is False and cfg.adaptive_GCN is True)
+        )
 
         if self.dynamic_GCN is True:
             supports_len += 1
 
-
-        self.time_step = cfg.time_step
+        self.time_step   = cfg.time_step
         self.TCN_out_dim = cfg.TCN_out_dim
 
-        # self.fc0s = nn.Linear(1, self.start_dim)
-        self.fc0s = nn.Conv2d(1, self.start_dim, kernel_size=(1, 1), stride=(1, 1), bias=True)  # 4维向量扩充
-        # self.fc0a = nn.Linear(a_dim, self.start_dim)
-        # self.fcsa = nn.Linear(self.start_dim*s_dim+self.start_dim, 64)
+        # -------------------------------------------------------------------
+        # Feature lifting layer
+        # -------------------------------------------------------------------
+        self.fc0s = nn.Conv2d(1, self.start_dim, kernel_size=(1, 1), stride=(1, 1), bias=True)
 
+        # -------------------------------------------------------------------
+        # Graph convolution backbone
+        # -------------------------------------------------------------------
         self.GCN_model = cfg.GCN_model
         if self.GCN_model == 'DGCN':
-            # self.gconv = T_cheby_conv_ds(c_out, 2 * c_out, K, Kt)(self.start_dim, self.GCN_out_dim, support_len=supports_len, dynamic_GCN=self.dynamic_GCN)  # dropout None or 0.x
-            self.gconv = cheby_conv_ds(self.start_dim, self.GCN_out_dim, K=2, device=self.device) #这个K就是multi_gcn里的order+1
+            self.gconv = cheby_conv_ds(
+                self.start_dim, self.GCN_out_dim, K=2, device=self.device
+            )
         elif self.GCN_model == 'GWNET':
-            self.gconv = multi_gcn(self.start_dim, self.GCN_out_dim, order=1, support_len=supports_len, dynamic_GCN=self.dynamic_GCN)  # dropout None or 0.x
+            self.gconv = multi_gcn(
+                self.start_dim, self.GCN_out_dim,
+                order=1, support_len=supports_len, dynamic_GCN=self.dynamic_GCN
+            )
 
+        self.gconv1 = None   # Placeholder for optional second GCN layer
 
-        # self.gconv1 = multi_gcn(self.GCN_out_dim, self.GCN_out_dim, support_len=supports_len, dynamic_GCN=self.dynamic_GCN)  # dropout None or 0.x
-        self.gconv1 = None
+        # -------------------------------------------------------------------
+        # Q-value output layers (with optional hidden layer)
+        # -------------------------------------------------------------------
         if self.hidden_dim is not None:
-            # self.fcsa = nn.Linear(self.GCN_out_dim*s_dim+a_dim, self.hidden_dim)
-            # self.fcsa = nn.Linear(self.GCN_out_dim*self.num_nodes+a_dim, self.hidden_dim)
-            self.fcsa = nn.Linear(self.TCN_out_dim*self.num_nodes+a_dim, self.hidden_dim)
-            # self.fcsa = nn.Linear(self.time_step*self.TCN_out_dim*self.num_nodes+a_dim, self.hidden_dim)
+            # GCN embedding concatenated with action → hidden → Q
+            self.fcsa  = nn.Linear(self.TCN_out_dim * self.num_nodes + a_dim, self.hidden_dim)
             self.q_out = nn.Linear(self.hidden_dim, 1)
         else:
-            self.q_out = nn.Linear(self.GCN_out_dim*self.num_nodes+a_dim, 1)
+            # Direct concatenation → Q
+            self.q_out = nn.Linear(self.GCN_out_dim * self.num_nodes + a_dim, 1)
 
+        # -------------------------------------------------------------------
+        # Adaptive adjacency module
+        # -------------------------------------------------------------------
+        self.multi_head_A = multi_head_A(
+            head=cfg.head_num, node_embedding=cfg.node_embedding,
+            num_nodes=self.num_nodes, device=device,
+            epsilon=cfg.epsilon, aggregate=self.multi_head_fuse
+        )
 
-        self.multi_head_A = multi_head_A(head=cfg.head_num, node_embedding=cfg.node_embedding, num_nodes=self.num_nodes, device=device, epsilon=cfg.epsilon, aggregate=self.multi_head_fuse)
-
-        # self.TCN=nn.Conv2d(self.GCN_out_dim * self.num_nodes, self.GCN_out_dim * self.num_nodes, kernel_size=(1, self.time_step), stride=(1,1), bias=True)
-        # self.TCN = nn.Linear(self.time_step, 1)
-        self.TCN = nn.Conv2d(self.GCN_out_dim, self.TCN_out_dim, kernel_size=(1, self.time_step),padding=(0,0),
-                          stride=(1,1), bias=True)
-        # self.TCN = nn.Conv2d(self.GCN_out_dim, self.TCN_out_dim, kernel_size=(1, 3),padding=(0,1),
-        #                   stride=(1,1), bias=True)
-        self.gru = GRU(length=self.time_step, in_dim=self.GCN_out_dim, hidden_dim=self.GCN_out_dim * 2, out_dim=self.TCN_out_dim, device=self.device)
-
+        # -------------------------------------------------------------------
+        # Temporal aggregation
+        # -------------------------------------------------------------------
+        self.TCN = nn.Conv2d(
+            self.GCN_out_dim, self.TCN_out_dim,
+            kernel_size=(1, self.time_step), padding=(0, 0), stride=(1, 1), bias=True
+        )
+        self.gru = GRU(
+            length=self.time_step, in_dim=self.GCN_out_dim,
+            hidden_dim=self.GCN_out_dim * 2, out_dim=self.TCN_out_dim, device=self.device
+        )
         self.TCN_adj = nn.Linear(self.time_step, 1)
-
-        self.LSTM = nn.LSTM(self.num_nodes, self.num_nodes, batch_first=True)  # b*n,l,c
+        self.LSTM    = nn.LSTM(self.num_nodes, self.num_nodes, batch_first=True)
 
     def forward(self, s, a):
-        # x = torch.cat([s, a], dim=1)
-        # x = F.relu(self.fc1(x))
+        """Forward pass: reshape state → GCN → concat action → Q-value.
 
-        # s = s.unsqueeze(-1) ##unsqueeze(-1)将输入向量[30]，变为一个节点一个特征的图输入数据[30,1]。
-        #x: b node*t
-        # x = self.bn(x)
+        Args:
+            s (Tensor): Flattened state (B, num_nodes * time_step).
+            a (Tensor): Action vector (B, a_dim).
+
+        Returns:
+            Tensor: Scalar Q-value, shape (B, 1).
+        """
+        # -------------------------------------------------------------------
+        # Reshape flat state into graph-structured tensor (B, N, C=1, T)
+        # -------------------------------------------------------------------
         if self.time_step == 1:
-            s = s.reshape(-1, self.num_nodes, 1, 1)  #（b node d 1）
+            s = s.reshape(-1, self.num_nodes, 1, 1)
         elif self.time_step > 1:
-            s = s.unsqueeze(-1).reshape(-1, self.num_nodes, 1, self.time_step) #（b node d t）
+            s = s.unsqueeze(-1).reshape(-1, self.num_nodes, 1, self.time_step)
 
-
+        # -------------------------------------------------------------------
+        # Feature lifting
+        # -------------------------------------------------------------------
         if self.start_dim > 1:
-            s = F.relu(self.fc0s(s)) #(b,node,start_dim)
+            s = F.relu(self.fc0s(s))
 
-        # a = F.relu(self.fc0a(a)) #仅有自己的action，不是图数据，所以直接线性映射
-
-        # calculate the current adaptive adj matrix once per iteration
-        new_supports = None #每次forward，new_supports都被清空了，注意每次forward完(经历一个batch数据，称为iteration)后都接backward更新参数的
-
+        # -------------------------------------------------------------------
+        # Compute adaptive adjacency
+        # -------------------------------------------------------------------
+        new_supports = None
         if self.adaptive_GCN:
             if not self.multi_head_fuse:
-                self.adp = self.multi_head_A(s if self.adaptive_GCN else None) #(head,792,792),只要list(adp)即可转换为长度为4，元素为(792,792)的矩阵列表
+                self.adp     = self.multi_head_A(s if self.adaptive_GCN else None)
                 new_supports = self.supports + list(self.adp)
-                # self.adp = torch.concat((self.supports[0].unsqueeze(0), self.adp), dim=0)
             else:
                 self.adp, self.adp_fuse = self.multi_head_A(s if self.adaptive_GCN else None)
                 new_supports = self.supports + list(self.adp_fuse)
         else:
             new_supports = self.supports
 
-
+        # -------------------------------------------------------------------
+        # Graph Convolution (1 or 2 layers)
+        # -------------------------------------------------------------------
         if self.GCN_layer < 2:
-            # x = F.relu(self.gconv(x, new_supports).reshape(-1, self.GCN_out_dim*self.num_nodes))  #(b,node,GCN_out_dim)  #reshape (b,node*start_dim)
             s = F.relu(self.gconv(s, new_supports))
             if self.time_step == 1:
-                s = s.reshape(-1, self.GCN_out_dim * self.num_nodes)  #时间维度是1，直接忽略
+                s = s.reshape(-1, self.GCN_out_dim * self.num_nodes)
             elif self.time_step > 1:
-                # s = s.reshape(-1, self.GCN_out_dim * self.num_nodes, self.time_step)
-                # s = self.TCN(s).squeeze(-1) #时间维度大于1，先时间卷积提取时间特征，
-
                 s = s.permute(0, 1, 3, 2)
-                # s = F.relu(self.TCN(s)).squeeze(-1).reshape(-1, self.GCN_out_dim * self.num_nodes)
-                s = F.relu(self.TCN(s)).squeeze(-1).reshape(-1, self.TCN_out_dim * self.num_nodes)
-                # s = F.relu(self.TCN(s)).reshape(-1, self.TCN_out_dim * self.num_nodes * self.time_step)
-                # s = self.gru(s).squeeze(-1).reshape(-1, self.TCN_out_dim * self.num_nodes)
-
-        else: #还没改
-            x = F.relu(self.gconv(x, new_supports))
+                s = F.relu(self.TCN(s)).squeeze(-1).reshape(
+                    -1, self.TCN_out_dim * self.num_nodes
+                )
+        else:
+            # Two GCN layers with residual connection (under construction)
+            x        = F.relu(self.gconv(x, new_supports))
             residual = x
-            x = F.relu(self.gconv1(x, new_supports))
-            x = (x + residual).reshape(-1, self.GCN_out_dim * self.num_nodes)
+            x        = F.relu(self.gconv1(x, new_supports))
+            x        = (x + residual).reshape(-1, self.GCN_out_dim * self.num_nodes)
 
-
-        x = torch.cat([s, a], dim=1)
+        # -------------------------------------------------------------------
+        # Fuse GCN state embedding with action, then compute Q-value
+        # -------------------------------------------------------------------
+        x = torch.cat([s, a], dim=1)    # Concatenate along feature axis
         if self.hidden_dim is not None:
-            x = F.relu(self.fcsa(x))
-        actions_value = self.q_out(x)
+            x = F.relu(self.fcsa(x))    # Optional non-linear mixing
+        actions_value = self.q_out(x)   # Scalar Q-value
 
         return actions_value
-
-
-
-
-
-
